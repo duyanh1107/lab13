@@ -5,6 +5,8 @@ import time
 from dataclasses import dataclass
 
 from .incidents import STATE
+from .pii import summarize_text
+from .tracing import get_client, observe
 
 
 @dataclass
@@ -24,7 +26,9 @@ class FakeLLM:
     def __init__(self, model: str = "claude-sonnet-4-5") -> None:
         self.model = model
 
+    @observe(name="llm-generation", as_type="generation", capture_input=False, capture_output=False)
     def generate(self, prompt: str) -> FakeResponse:
+        langfuse = get_client()
         time.sleep(0.15)
         input_tokens = max(20, len(prompt) // 4)
         output_tokens = random.randint(80, 180)
@@ -33,5 +37,11 @@ class FakeLLM:
         answer = (
             "Starter answer. Teams should improve this output logic and add better quality checks. "
             "Use retrieved context and keep responses concise."
+        )
+        langfuse.update_current_generation(
+            model=self.model,
+            input={"prompt_preview": summarize_text(prompt)},
+            output={"answer_preview": summarize_text(answer)},
+            usage_details={"input": input_tokens, "output": output_tokens},
         )
         return FakeResponse(text=answer, usage=FakeUsage(input_tokens, output_tokens), model=self.model)

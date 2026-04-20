@@ -13,7 +13,7 @@ from .metrics import record_error, snapshot
 from .middleware import CorrelationIdMiddleware
 from .pii import hash_user_id, summarize_text
 from .schemas import ChatRequest, ChatResponse
-from .tracing import tracing_enabled
+from .tracing import get_client, propagate_attributes, tracing_enabled
 
 configure_logging()
 log = get_logger()
@@ -32,6 +32,14 @@ async def startup() -> None:
     )
 
 
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    if tracing_enabled():
+        client = get_client()
+        client.flush()
+        client.shutdown()
+
+
 @app.get("/health")
 async def health() -> dict:
     return {"ok": True, "tracing_enabled": tracing_enabled(), "incidents": status()}
@@ -44,21 +52,38 @@ async def metrics() -> dict:
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: Request, body: ChatRequest) -> ChatResponse:
-    # TODO: Enrich logs with request context (user_id_hash, session_id, feature, model, env)
-    # bind_contextvars(...)
-    
+    bind_contextvars(
+        correlation_id=request.state.correlation_id,
+        env=os.getenv("APP_ENV", "dev"),
+        user_id_hash=hash_user_id(body.user_id),
+        session_id=body.session_id,
+        feature=body.feature,
+        model=agent.model,
+    )
+
     log.info(
         "request_received",
         service="api",
         payload={"message_preview": summarize_text(body.message)},
     )
     try:
-        result = agent.run(
-            user_id=body.user_id,
-            feature=body.feature,
+        with propagate_attributes(
+            trace_name="chat-request",
+            user_id=hash_user_id(body.user_id),
             session_id=body.session_id,
-            message=body.message,
-        )
+            tags=["lab", body.feature, agent.model, os.getenv("APP_ENV", "dev")],
+            metadata={
+                "correlation_id": request.state.correlation_id,
+                "feature": body.feature,
+                "service": "api",
+            },
+        ):
+            result = agent.run(
+                user_id=body.user_id,
+                feature=body.feature,
+                session_id=body.session_id,
+                message=body.message,
+            )
         log.info(
             "response_sent",
             service="api",

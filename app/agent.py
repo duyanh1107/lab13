@@ -7,7 +7,7 @@ from . import metrics
 from .mock_llm import FakeLLM
 from .mock_rag import retrieve
 from .pii import hash_user_id, summarize_text
-from .tracing import langfuse_context, observe
+from .tracing import get_client, observe
 
 
 @dataclass
@@ -25,9 +25,17 @@ class LabAgent:
         self.model = model
         self.llm = FakeLLM(model=model)
 
-    @observe()
+    @observe(name="chat-request", capture_input=False, capture_output=False)
     def run(self, user_id: str, feature: str, session_id: str, message: str) -> AgentResult:
+        langfuse = get_client()
         started = time.perf_counter()
+        langfuse.update_current_span(
+            input={"message": summarize_text(message), "feature": feature},
+            metadata={
+                "session_id": session_id,
+                "user_id_hash": hash_user_id(user_id),
+            },
+        )
         docs = retrieve(message)
         prompt = f"Feature={feature}\nDocs={docs}\nQuestion={message}"
         response = self.llm.generate(prompt)
@@ -35,14 +43,21 @@ class LabAgent:
         latency_ms = int((time.perf_counter() - started) * 1000)
         cost_usd = self._estimate_cost(response.usage.input_tokens, response.usage.output_tokens)
 
-        langfuse_context.update_current_trace(
-            user_id=hash_user_id(user_id),
-            session_id=session_id,
-            tags=["lab", feature, self.model],
+        langfuse.update_current_span(
+            output={
+                "answer_preview": summarize_text(response.text),
+                "quality_score": quality_score,
+            },
+            metadata={
+                "doc_count": len(docs),
+                "query_preview": summarize_text(message),
+            },
         )
-        langfuse_context.update_current_observation(
-            metadata={"doc_count": len(docs), "query_preview": summarize_text(message)},
-            usage_details={"input": response.usage.input_tokens, "output": response.usage.output_tokens},
+        langfuse.score_current_trace(
+            name="quality_score",
+            value=quality_score,
+            data_type="NUMERIC",
+            comment="Heuristic quality proxy for the Day 13 observability lab.",
         )
 
         metrics.record_request(
